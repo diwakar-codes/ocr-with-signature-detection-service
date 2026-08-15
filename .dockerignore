@@ -1,0 +1,7 @@
+training
+validation
+.git
+.gitignore
+__pycache__
+*.pyc
+.venv

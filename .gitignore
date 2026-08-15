@@ -1,0 +1,21 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+*.zip
+*.pt
+
+training/data/signverod_yolo/
+training/detections/
+models/signature/*/
+!models/signature/.gitkeep
+
+validation/signed/*
+validation/unsigned/*
+!validation/signed/.gitkeep
+!validation/unsigned/.gitkeep
+
+# Contains real personal data (name, address, mobile, email, bank details) from a
+# real user's form scan — never commit. Kept locally for reference only.
+raw_text.txt
