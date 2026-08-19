@@ -1,24 +1,40 @@
-import json
 import time
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
-from app.pipeline import fields_regex, preprocess
-from app.pipeline.ocr import router as ocr_router
-from app.pipeline.ocr import text_extractor
+from app.pipeline import kv_gliner, kv_layoutlmv3, preprocess
+from app.pipeline.ocr import rapidocr_engine
+from app.pipeline.signature import detector as signature_detector
 from app.pipeline.signature import service as signature_service
 from app.schemas import (
     DetectSignatureResponse,
+    ExtractionEngine,
     ExtractResponse,
     ExtractTextResponse,
+    KeyValuePair,
     ModelChoice,
-    OCREngine,
     ROIBox,
 )
-from app.templates import DocumentTemplate, get_template
 
-app = FastAPI(title="Banking Form Extraction Service")
+_ENGINES = {
+    ExtractionEngine.layoutlmv3: kv_layoutlmv3.extract_key_values,
+    ExtractionEngine.gliner: kv_gliner.extract_key_values,
+}
+
+app = FastAPI(title="Dynamic Form Extraction Service")
+
+
+@app.on_event("startup")
+def _warm_models() -> None:
+    """Models are lazily @lru_cache-loaded on first use — measured cold-start cost on
+    this machine: RapidOCR 7.2s, YOLO11n 5.6s (vs. ~3s/~0.4s once warm). Left lazy,
+    that entire cost lands on whichever request happens to arrive first; loading
+    eagerly here instead means it's paid once at server startup, not by a real caller."""
+    rapidocr_engine._engine()
+    signature_detector._load(ModelChoice.yolo11n)
+    kv_layoutlmv3._load()
+    kv_gliner._load()
 
 
 @app.get("/health")
@@ -26,163 +42,82 @@ def health():
     return {"status": "ok"}
 
 
-def _resolve_document_type(document_type: str) -> str:
-    # A form-data key present with a blank value (an easy thing to leave behind in
-    # Postman) arrives here as "", not as "unset" — so Form("mgl_png_form")'s default
-    # never kicks in on its own. Treat blank the same as omitted.
-    return document_type.strip() or "mgl_png_form"
-
-
-def _get_template_or_400(document_type: str) -> DocumentTemplate:
-    try:
-        return get_template(document_type)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-def _parse_overrides(roi_overrides: str | None) -> dict[str, tuple[int, int, int, int]]:
-    if not roi_overrides:
-        return {}
-    try:
-        raw = json.loads(roi_overrides)
-        return {name: tuple(ROIBox(**box).model_dump().values()) for name, box in raw.items()}
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid roi_overrides: {exc}") from exc
-
-
-async def _load_page(file: UploadFile, template: DocumentTemplate) -> tuple[np.ndarray, float]:
-    """Returns (normalized_page, preprocess_ms)."""
+async def _load_page(file: UploadFile) -> tuple[np.ndarray, float]:
+    """Returns (page_image, preprocess_ms)."""
     file_bytes = await file.read()
     t0 = time.perf_counter()
     try:
         raw_page = preprocess.load_first_page(file_bytes, file.content_type or "")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not read document: {exc}") from exc
-    page = preprocess.normalize_page(raw_page, template.page_size)
+    page = preprocess.normalize_page(raw_page)
     return page, (time.perf_counter() - t0) * 1000
 
 
-def _extract_text(
-    page: np.ndarray,
-    template: DocumentTemplate,
-    ocr_engine: OCREngine,
-    overrides: dict[str, tuple[int, int, int, int]],
-) -> tuple[dict[str, str], dict[str, bool], float]:
-    """Returns (fields, field_valid, ocr_ms)."""
+def _extract_key_values(page: np.ndarray, engine: ExtractionEngine) -> tuple[dict[str, KeyValuePair], float]:
+    """Returns (key_values, extraction_ms)."""
     t0 = time.perf_counter()
-    field_overrides = {k: v for k, v in overrides.items() if k in template.fields}
-    raw_fields, page_boxes = ocr_router.extract_fields(page, template, ocr_engine, field_overrides)
-    validated = fields_regex.clean_fields(raw_fields)
-
-    # Whole-text regex fallback: only consulted for fields the ROI-cropped result
-    # already failed validation on, so a fallback miss/false-positive can never
-    # regress a field that was already correct (see app/pipeline/ocr/text_extractor.py).
-    if page_boxes is not None:
-        page_text = text_extractor.build_reading_order_text(page_boxes)
-        for name, result in validated.items():
-            if result.valid:
-                continue
-            fallback_raw = text_extractor.extract_field(name, page_text)
-            if fallback_raw is None:
-                continue
-            fallback_result = fields_regex.clean_and_validate(name, fallback_raw)
-            if fallback_result.valid:
-                validated[name] = fallback_result
-
-    validated = fields_regex.apply_empty_defaults(validated)
-    fields = {name: v.value for name, v in validated.items()}
-    field_valid = {name: v.valid for name, v in validated.items()}
-    return fields, field_valid, (time.perf_counter() - t0) * 1000
-
-
-def _detect_signatures(
-    page: np.ndarray,
-    template: DocumentTemplate,
-    signature_model: ModelChoice,
-    overrides: dict[str, tuple[int, int, int, int]],
-):
-    # Anything in overrides that isn't a field name is assumed to be a signature-zone
-    # override, keyed by zone name (e.g. "applicant", "dma" for mgl_png_form).
-    signature_overrides = {k: v for k, v in overrides.items() if k not in template.fields}
-    return signature_service.detect(page, template, signature_model, signature_overrides)
+    raw_results = _ENGINES[engine](page)
+    key_values = {
+        key: KeyValuePair(
+            value=r.value,
+            value_type=r.value_type,
+            valid=r.valid,
+            key_bbox=ROIBox(x1=r.key_bbox.x1, y1=r.key_bbox.y1, x2=r.key_bbox.x2, y2=r.key_bbox.y2),
+            value_bbox=ROIBox(x1=r.value_bbox.x1, y1=r.value_bbox.y1, x2=r.value_bbox.x2, y2=r.value_bbox.y2),
+        )
+        for key, r in raw_results.items()
+    }
+    return key_values, (time.perf_counter() - t0) * 1000
 
 
 @app.post("/extract-text", response_model=ExtractTextResponse)
 async def extract_text(
     file: UploadFile = File(...),
-    document_type: str = Form("mgl_png_form"),
-    ocr_engine: OCREngine = Form(OCREngine.rapidocr),
-    roi_overrides: str | None = Form(None),
+    extraction_engine: ExtractionEngine = Form(ExtractionEngine.layoutlmv3),
 ):
-    """OCR field extraction only — no signature detection."""
-    document_type = _resolve_document_type(document_type)
-    template = _get_template_or_400(document_type)
-    overrides = _parse_overrides(roi_overrides)
+    """Dynamic key-value extraction only — no signature detection."""
+    page, preprocess_ms = await _load_page(file)
+    key_values, extraction_ms = _extract_key_values(page, extraction_engine)
 
-    page, preprocess_ms = await _load_page(file, template)
-    fields, field_valid, ocr_ms = _extract_text(page, template, ocr_engine, overrides)
+    timing_ms = {"preprocess_ms": preprocess_ms, "extraction_ms": extraction_ms}
+    timing_ms["total_ms"] = sum(timing_ms.values())
 
-    timing_ms = {"preprocess_ms": preprocess_ms, "ocr_ms": ocr_ms, "total_ms": preprocess_ms + ocr_ms}
-    return ExtractTextResponse(
-        document_type=document_type,
-        ocr_engine_used=ocr_engine,
-        fields=fields,
-        field_valid=field_valid,
-        timing_ms=timing_ms,
-    )
+    return ExtractTextResponse(key_values=key_values, timing_ms=timing_ms)
 
 
 @app.post("/detect-signature", response_model=DetectSignatureResponse)
 async def detect_signature(
     file: UploadFile = File(...),
-    document_type: str = Form("mgl_png_form"),
     signature_model: ModelChoice = Form(ModelChoice.yolo11n),
-    roi_overrides: str | None = Form(None),
 ):
-    """Signature presence + bounding-box detection only — no OCR field extraction."""
-    document_type = _resolve_document_type(document_type)
-    template = _get_template_or_400(document_type)
-    overrides = _parse_overrides(roi_overrides)
-
-    page, preprocess_ms = await _load_page(file, template)
-    signatures, signature_timing = _detect_signatures(page, template, signature_model, overrides)
+    """Signature presence + bounding-box detection only — no key-value extraction."""
+    page, preprocess_ms = await _load_page(file)
+    signatures, signature_timing = signature_service.detect(page, signature_model)
 
     timing_ms = {
         "preprocess_ms": preprocess_ms,
         **signature_timing,
         "total_ms": preprocess_ms + sum(signature_timing.values()),
     }
-    return DetectSignatureResponse(document_type=document_type, signatures=signatures, timing_ms=timing_ms)
+    return DetectSignatureResponse(signatures=signatures, timing_ms=timing_ms)
 
 
 @app.post("/extract", response_model=ExtractResponse)
 async def extract(
     file: UploadFile = File(...),
-    document_type: str = Form("mgl_png_form"),
-    ocr_engine: OCREngine = Form(OCREngine.rapidocr),
+    extraction_engine: ExtractionEngine = Form(ExtractionEngine.layoutlmv3),
     signature_model: ModelChoice = Form(ModelChoice.yolo11n),
-    roi_overrides: str | None = Form(None),
 ):
-    """Combined: OCR field extraction + signature detection in one pass over the page."""
-    document_type = _resolve_document_type(document_type)
-    template = _get_template_or_400(document_type)
-    overrides = _parse_overrides(roi_overrides)
-
-    page, preprocess_ms = await _load_page(file, template)
-    fields, field_valid, ocr_ms = _extract_text(page, template, ocr_engine, overrides)
-    signatures, signature_timing = _detect_signatures(page, template, signature_model, overrides)
+    """Combined: dynamic key-value extraction + signature detection in one pass."""
+    page, preprocess_ms = await _load_page(file)
+    key_values, extraction_ms = _extract_key_values(page, extraction_engine)
+    signatures, signature_timing = signature_service.detect(page, signature_model)
 
     timing_ms = {
         "preprocess_ms": preprocess_ms,
-        "ocr_ms": ocr_ms,
+        "extraction_ms": extraction_ms,
         **signature_timing,
-        "total_ms": preprocess_ms + ocr_ms + sum(signature_timing.values()),
     }
-    return ExtractResponse(
-        document_type=document_type,
-        ocr_engine_used=ocr_engine,
-        fields=fields,
-        field_valid=field_valid,
-        signatures=signatures,
-        timing_ms=timing_ms,
-    )
+    timing_ms["total_ms"] = sum(timing_ms.values())
+    return ExtractResponse(key_values=key_values, signatures=signatures, timing_ms=timing_ms)

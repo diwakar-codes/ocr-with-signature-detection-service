@@ -52,15 +52,12 @@ def _load_image(file_bytes: bytes) -> np.ndarray:
     return cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
 
 
-def normalize_page(image: np.ndarray, page_size: tuple[int, int]) -> np.ndarray:
-    """Resize to the template's expected (width, height), preserving aspect ratio
-    with white padding, so template ROI coordinates stay valid."""
-    target_w, target_h = page_size
+def normalize_page(image: np.ndarray, max_side: int = 2000) -> np.ndarray:
+    """Downscale oversized pages for consistent OCR/detection performance. No longer
+    resizes to a fixed target size — that only existed to keep hardcoded per-template
+    pixel ROIs valid, which the dynamic key-value extractor doesn't use."""
     h, w = image.shape[:2]
-    scale = min(target_w / w, target_h / h)
-    new_w, new_h = int(w * scale), int(h * scale)
-    resized = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-    canvas = np.full((target_h, target_w, 3), 255, dtype=np.uint8)
-    canvas[0:new_h, 0:new_w] = resized
-    return canvas
+    scale = min(1.0, max_side / max(h, w))
+    if scale >= 1.0:
+        return image
+    return cv2.resize(image, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)

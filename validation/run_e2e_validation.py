@@ -6,9 +6,16 @@ Layout:
     validation/signed/*.{png,jpg,pdf}      # your own scans, known to be signed
     validation/unsigned/*.{png,jpg,pdf}    # your own scans, known to be unsigned
 
+"Signed" here means "the service found at least one present signature anywhere on the
+page" — now that detection is template-free (no fixed "applicant" zone to check
+specifically), there's no way to distinguish which detected signature is the
+applicant's own versus some other signer without that semantic label. If your
+documents have multiple signers and that distinction matters, this needs a smarter
+check than "any signature present" — flagging as a known limitation of going template-
+free rather than silently guessing.
+
 Usage:
-    python validation/run_e2e_validation.py --url http://localhost:8000 \
-        --document-type mgl_png_form --ocr-engine rapidocr --signature-model yolo11n
+    python validation/run_e2e_validation.py --url http://localhost:8000 --signature-model yolo11n
 """
 
 import argparse
@@ -27,7 +34,7 @@ def _content_type(path: Path) -> str:
     return "application/pdf" if path.suffix.lower() == ".pdf" else f"image/{path.suffix.lstrip('.').lower()}"
 
 
-def run(url: str, document_type: str, ocr_engine: str, signature_model: str) -> None:
+def run(url: str, signature_model: str) -> None:
     root = Path(__file__).parent
     samples = [(p, True) for p in _files_in(root / "signed")] + [(p, False) for p in _files_in(root / "unsigned")]
     if not samples:
@@ -39,24 +46,14 @@ def run(url: str, document_type: str, ocr_engine: str, signature_model: str) -> 
     for path, expected_signed in samples:
         with open(path, "rb") as f:
             response = requests.post(
-                f"{url}/extract",
+                f"{url}/detect-signature",
                 files={"file": (path.name, f, _content_type(path))},
-                data={
-                    "document_type": document_type,
-                    "ocr_engine": ocr_engine,
-                    "signature_model": signature_model,
-                },
+                data={"signature_model": signature_model},
                 timeout=30,
             )
         response.raise_for_status()
         body = response.json()
-        # "Is this document signed" means the applicant's own signature specifically —
-        # the DMA/office-use signature is a staff sign-off added later, unrelated to
-        # whether the customer signed. Falls back to whatever zone is present (e.g.
-        # "signature_0") for a document_type with no named "applicant" zone.
-        signatures = body["signatures"]
-        applicant = signatures.get("applicant") or next(iter(signatures.values()), None)
-        predicted_signed = bool(applicant and applicant["present"])
+        predicted_signed = any(sig["present"] for sig in body["signatures"].values())
         latencies.append(body["timing_ms"]["total_ms"])
 
         if expected_signed and predicted_signed:
@@ -90,9 +87,7 @@ def run(url: str, document_type: str, ocr_engine: str, signature_model: str) -> 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="http://localhost:8000")
-    parser.add_argument("--document-type", default="mgl_png_form")
-    parser.add_argument("--ocr-engine", default="rapidocr", choices=["rapidocr", "trocr", "hybrid"])
     parser.add_argument("--signature-model", default="yolo11n", choices=["yolo11n", "yolo11s"])
     args = parser.parse_args()
 
-    run(args.url, args.document_type, args.ocr_engine, args.signature_model)
+    run(args.url, args.signature_model)

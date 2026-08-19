@@ -1,6 +1,6 @@
-"""YOLO11 signature-region detector. Used only when no known template ROI is
-available for the signature field; weight path per model is set in app/config.py
-once training/evaluate.py has picked a winning run."""
+"""YOLO11 signature-region detector — the sole signature-detection path now that
+there's no fixed-template ROI fallback. Weight path per model is set in
+app/config.py once training/evaluate.py has picked a winning run."""
 
 from functools import lru_cache
 from typing import TYPE_CHECKING
@@ -28,12 +28,20 @@ def _load(model_choice: ModelChoice) -> "YOLO":
 
 
 def detect_signatures(
-    image: np.ndarray, model_choice: ModelChoice, conf: float = 0.25
+    image: np.ndarray, model_choice: ModelChoice, conf: float = 0.07
 ) -> list[tuple[tuple[int, int, int, int], float]]:
     """Returns every detection above `conf` as (bbox, confidence), highest confidence
     first — a page can genuinely have more than one signature (this project's own
     sample form has two: applicant + DMA), so this reports however many the model
-    finds rather than only the single best one."""
+    finds rather than only the single best one.
+
+    Default lowered from 0.25 to 0.07: real-world testing found a genuine cursive
+    signature the model correctly located but only at ~0.10 confidence, while its
+    lone false positive at that threshold scored ~0.04. An earlier pass at this fix
+    set the threshold to 0.15 — which is actually *above* both those numbers, so it
+    excluded the real detection too; 0.07 is the value that's actually between them.
+    This was tested against only 2 real samples; revisit once more are available
+    (see validation/run_e2e_validation.py)."""
     model = _load(model_choice)
     results = model.predict(image, conf=conf, verbose=False)
     if not results or results[0].boxes is None or len(results[0].boxes) == 0:
